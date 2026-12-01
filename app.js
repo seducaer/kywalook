@@ -357,23 +357,36 @@ function aiNote(v) {
 }
 async function runAI() {
   const items = aiItems(); if (!items.length) return;
-  Object.assign(state, { aiRun: 'run', aiDone: 0, aiTotal: items.length, aiErr: '' }); keepScroll(renderResults);
-  const chunks = []; for (let i = 0; i < items.length; i += 6) chunks.push(items.slice(i, i + 6));
-  let k = 0, fail = '';
+  Object.assign(state, { aiRun: 'run', aiDone: 0, aiTotal: items.length, aiErr: '', aiMiss: 0 }); keepScroll(renderResults);
+  // 한 번에 4문장씩. 답이 잘리거나 늦어진 묶음은 한 문장씩 나눠 한 번 더 보냄(solo)
+  const queue = []; for (let i = 0; i < items.length; i += 4) queue.push({ c: items.slice(i, i + 4), solo: false });
+  let fail = '';
+  const split = (list) => list.forEach((x) => queue.push({ c: [x], solo: true }));
+  const giveUp = (n) => { state.aiMiss += n; state.aiDone += n; keepScroll(renderResults); };
   const worker = async () => {
-    while (k < chunks.length && !fail) {
-      const c = chunks[k++];
+    while (queue.length && !fail) {
+      const { c, solo } = queue.shift();
       try {
-        const ac = new AbortController(), tm = setTimeout(() => ac.abort(), 45000);
+        const ac = new AbortController(), tm = setTimeout(() => ac.abort(), 55000);
         const r = await fetch('/api/review', { method: 'POST', headers: Object.assign({ 'Content-Type': 'application/json' }, window.SALPIM_AUTH ? window.SALPIM_AUTH.headers() : {}), body: JSON.stringify({ items: c }), signal: ac.signal });
         clearTimeout(tm);
         if (r.status === 404) { fail = 'nofn'; break; }
         if (r.status === 401) { fail = 'auth'; break; }
         const d = await r.json().catch(() => ({}));
-        if (!r.ok) { fail = d.error === 'no_key' ? 'nokey' : 'api'; state.aiCode = `${r.status}${d.error ? ' · ' + d.error : ''}${d.status ? ' ' + d.status : ''}${d.detail ? ' · ' + d.detail : ''}`; break; }
-        d.results.forEach((x) => { state.ai[x.id] = x; });
-      } catch (e) { fail = e.name === 'AbortError' ? 'slow' : 'net'; break; }
-      state.aiDone += c.length; keepScroll(renderResults);
+        if (!r.ok) {
+          // AI 답을 읽지 못했거나(parse) 함수가 시간 안에 못 끝낸 경우(error 없는 502·504): 나눠서 다시, 그래도 안 되면 그 문장만 건너뜀
+          if (d.error === 'parse' || (!d.error && (r.status === 502 || r.status === 504))) { if (solo) giveUp(c.length); else split(c); continue; }
+          fail = d.error === 'no_key' ? 'nokey' : 'api'; state.aiCode = `${r.status}${d.error ? ' · ' + d.error : ''}${d.status ? ' ' + d.status : ''}${d.detail ? ' · ' + d.detail : ''}`; break;
+        }
+        (d.results || []).forEach((x) => { state.ai[x.id] = x; });
+        const left = c.filter((x) => !state.ai[x.id]);
+        state.aiDone += c.length - left.length;
+        if (left.length) { if (solo) giveUp(left.length); else split(left); }
+      } catch (e) {
+        if (e.name === 'AbortError' && !solo) { split(c); continue; }
+        fail = e.name === 'AbortError' ? 'slow' : 'net'; break;
+      }
+      keepScroll(renderResults);
     }
   };
   await Promise.all([worker(), worker(), worker(), worker()]);
@@ -385,6 +398,8 @@ function aiPanel() {
   if (s.aiRun === 'run') return `<div class="aip"><p><b>맥락까지 살펴보는 중이에요</b> · ${s.aiDone}/${s.aiTotal}문장</p><div class="aibar"><i style="width:${Math.round(100 * s.aiDone / Math.max(1, s.aiTotal))}%"></i></div></div>`;
   if (s.aiRun === 'done') {
     const vs = Object.values(s.ai), n = (v) => vs.filter((x) => x.v === v).length;
+    const sum = `고쳐 쓰면 좋은 곳 ${n('fix')} · 한 번 더 읽어볼 곳 ${n('check')} · 맥락상 괜찮은 곳 ${n('ok')}`, rest = aiItems().length;
+    if (rest) return `<div class="aip"><div><p><b>맥락까지 살펴봤어요.</b> ${sum}.</p><p class="ai-err">${rest}문장은 AI가 답을 주지 못했어요. 버튼을 누르면 그 문장만 다시 살펴봐요.</p></div><button type="button" class="aibtn" data-act="ai">남은 문장 살펴보기</button></div>`;
     return `<div class="aip done"><p><b>맥락까지 살펴봤어요.</b> 고쳐 쓰면 좋은 곳 ${n('fix')} · 한 번 더 읽어볼 곳 ${n('check')} · 맥락상 괜찮은 곳 ${n('ok')}. 괜찮아 보이는 항목은 아래로 내렸어요.</p><p class="note">AI 판단도 참고 의견이에요. 최종 판단은 읽는 분이 해 주세요.</p></div>`;
   }
   const err = { nofn: '이 주소에는 맥락 확인 기능이 설치되어 있지 않아요. 배포 안내의 ‘맥락 확인 켜기’를 참고해 주세요.', nokey: '맥락 확인용 API 키가 아직 설정되지 않았어요.', api: 'AI 응답에 문제가 생겼어요. 잠시 뒤 다시 눌러 주세요. 이미 살펴본 문장은 그대로 남아요.', net: '연결이 끊겼어요. 잠시 뒤 다시 눌러 주세요.', auth: '들어가기 정보가 바뀌었어요. 다시 들어간 뒤 눌러 주세요. 이미 살펴본 문장은 그대로 남아요.', slow: 'AI 응답이 너무 오래 걸려요. 잠시 뒤 다시 눌러 주세요. 이미 살펴본 문장은 그대로 남아요.' }[s.aiErr];
